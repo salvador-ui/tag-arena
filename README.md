@@ -2,7 +2,9 @@
 
 An online multiplayer platformer tag game in a **single HTML file** — no install, no ads, no server to run.
 
-**Play:** https://salvador-ui.github.io/tag-arena/ (or just open `index.html` in a browser)
+**Play:** https://salvador-ui.github.io/tag-arena/
+
+**Download:** grab the single HTML file from [Releases](https://github.com/salvador-ui/tag-arena/releases/latest) and open it in any browser. See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 
 ## How to play
 1. Pick a name and a color.
