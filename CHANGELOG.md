@@ -3,6 +3,20 @@
 All notable changes to Tag Arena. Each version's single HTML file is attached to its
 [GitHub release](https://github.com/salvador-ui/tag-arena/releases).
 
+## [1.2.0] - 2026-12-04
+
+### Fixed
+- **Bots no longer get stuck.** Bots used to jump into the underside of platforms over and over
+  (especially with solid platforms on) or pace back and forth at ramps. They now plan routes:
+  - When a match is set up, the game simulates moves from every platform with the real physics
+    (jumps, double jumps, jumping out and back around overhangs, walking off ledges, dropping through)
+    and records where each one lands. Bots follow the shortest route and replay those exact moves.
+  - Taggers path to the platform you're on (or the closest reachable spot if you're hiding in a nook).
+  - Runners pick escape spots far from the taggers and path there.
+  - In testing, a tagger bot reached a player standing still in 399 of 400 chases across all maps and
+    both platform modes, and no bot got stuck in 6-bot matches.
+- Bots stop precisely before jumping instead of jittering around their takeoff spot.
+
 ## [1.1.0] - 2026-12-04
 
 ### Added

@@ -310,7 +310,7 @@ function getMap(id){ if(!MAP_DEFS[id]) id='meadow'; return MAP_CACHE[id]||(MAP_C
 const DT=1/60;
 const PHYS={GRAV:2300,SPEED:330,JUMP:790,JUMP2:700,BOUNCE:1350,PW:30,PH:30};
 const TAG_COOLDOWN=1.5;          // new tagger can't tag for this long (no instant tag-backs)
-const VERSION='1.1.0';
+const VERSION='1.2.0';
 const MAX_PLAYERS=12;
 const PEER_PREFIX='tagarena-v1-';
 const COLORS=['#ff4d4d','#ff9f1c','#ffd23f','#7bd389','#2ec4b6','#3a86ff','#8338ec','#ff5fa2','#f5f5f5','#3b3b4f','#a0522d','#00e5ff'];
@@ -420,7 +420,7 @@ const overlap=(a,b)=>a.x<b.x+b.w&&a.x+a.w>b.x&&a.y<b.y+b.h&&a.y+a.h>b.y;
 
 function stepPhys(p,inp,dt,map){
   const ice=map.theme.ice;
-  const max=PHYS.SPEED*(p.it?1.08:1)*(p.bot?0.92:1);
+  const max=PHYS.SPEED*(p.it&&!p.scripted?1.08:1)*(p.bot?0.92:1);
   const want=((inp.r?1:0)-(inp.l?1:0))*max;
   const acc=p.onGround?(ice?(want===0?320:1000):3600):2200;
   p.vx=approach(p.vx,want,acc*dt);
@@ -496,7 +496,7 @@ function stepPhys(p,inp,dt,map){
         if(landed&&ry>=b) continue;   // already standing on something higher (e.g. floor at ramp foot)
         const step=Math.abs(sl)*Math.abs(p.vx)*dt+4;
         if(b>=ry-(wasGround?step:0)&&prevBottom<=ry+step+(wasGround?10:0)){
-          p.y=ry-p.h;p.vy=0;landed=true;p.groundPlat=null;break;
+          p.y=ry-p.h;p.vy=0;landed=true;p.groundPlat=r;break;
         }
       }
     }
@@ -514,18 +514,270 @@ function respawn(p,map){
 }
 
 /* =========================================================================
+   BOT NAVIGATION — a graph of walkable surfaces (floor, platforms, pillar
+   tops, ramps) with the moves that connect them: walk (ramp ends), jump up
+   (from beside an edge when platforms are solid), fall off an end, and drop
+   through (classic mode). Shortest routes are precomputed per map + mode.
+   ========================================================================= */
+const NAV_CACHE={};
+const surfY=(n,x)=>n.ramp?n.ramp.y1+(clamp(x,n.x1,n.x2)-n.x1)*(n.ramp.y2-n.ramp.y1)/(n.ramp.x2-n.ramp.x1):n.y;
+function navFor(map,solid){
+  const key=map.id+(solid?':s':':c');
+  if(NAV_CACHE[key]) return NAV_CACHE[key];
+  const nodes=[];
+  const floor=map.solids.find(s=>s.floor);
+  const pillars=map.solids.filter(s=>s.pillar);
+  nodes.push({x1:0,x2:map.w,y:floor.y,ref:floor,floor:true});
+  for(const s of pillars) nodes.push({x1:s.x,x2:s.x+s.w,y:s.y,ref:s});
+  for(const o of map.oneways) if(!o.bounce) nodes.push({x1:o.x,x2:o.x+o.w,y:o.y,ref:o,oneway:true});
+  // a block standing on a surface cuts it in two
+  for(const pl of pillars) for(let k=nodes.length-1;k>=0;k--){
+    const n=nodes[k];
+    if(n.ref===pl||Math.abs(pl.y+pl.h-n.y)>2||pl.x>=n.x2||pl.x+pl.w<=n.x1) continue;
+    const parts=[]; if(pl.x-n.x1>=8) parts.push({...n,x2:pl.x}); if(n.x2-(pl.x+pl.w)>=8) parts.push({...n,x1:pl.x+pl.w});
+    nodes.splice(k,1,...parts);
+  }
+  // A ramp's foot in the middle of a surface splits it: walking into the foot takes you up the ramp.
+  for(const r of map.ramps) for(const [ex,ey] of [[r.x1,r.y1],[r.x2,r.y2]]){
+    for(let k=nodes.length-1;k>=0;k--){
+      const n=nodes[k];
+      if(Math.abs(n.y-ey)>8||ex<=n.x1+1||ex>=n.x2-1) continue;
+      nodes.splice(k,1,{...n,x2:ex,footR:true},{...n,x1:ex,footL:true});
+    }
+  }
+    for(const r of map.ramps) nodes.push({x1:r.x1,x2:r.x2,y:Math.min(r.y1,r.y2),ramp:r,ref:r});
+  const flat=nodes.filter(n=>!n.ramp);
+  const PW=PHYS.PW;
+  const edges=nodes.map(()=>[]);
+  const add=(i,j,e)=>{ e.to=j; edges[i].push(e); };
+  const nodeAtLanding=p=>{
+    if(p.groundPlat){
+      const cx=p.x+PW/2; let bi=-1,bd=Infinity;
+      nodes.forEach((n,i)=>{ if(n.ref!==p.groundPlat) return; const d=cx<n.x1?n.x1-cx:cx>n.x2?cx-n.x2:0; if(d<bd){bd=d;bi=i;} });
+      if(bi>=0&&bd<=PW) return bi;
+    }
+    return -1;
+  };
+  // ---- ramps: walk between a ramp and the surfaces its ends touch
+  nodes.forEach((A,i)=>{
+    if(!A.ramp) return;
+    const r=A.ramp;
+    for(const [ex,ey,dir] of [[r.x1,r.y1,-1],[r.x2,r.y2,1]]){
+      nodes.forEach((B,j)=>{
+        if(B.ramp||Math.abs(B.y-ey)>8||B.x1>ex+14||B.x2<ex-14) return;
+        const outside=dir>0?B.x2>ex+0.5:B.x1<ex-0.5;   // the side the ramp end leads onto
+        if(outside){
+          add(i,j,{type:'walk',tx:ex+dir*24,dir,cost:Math.abs(r.x2-r.x1)*0.5});
+          add(j,i,{type:'walk',tx:ex-dir*20,dir:-dir,cost:Math.abs(r.x2-r.x1)*0.5});
+        } else {                       // surface running underneath: walk into the foot to get onto the ramp
+          add(j,i,{type:'walk',tx:ex+dir*24,dir,cost:Math.abs(r.x2-r.x1)*0.5+40});
+        }
+      });
+    }
+  });
+  // ---- jumps & falls: SIMULATE scripted moves with the real physics and record where they land.
+  const prevSolid=S.solidPlats; S.solidPlats=solid;
+  const sim=(sub,x,y,sc)=>{
+    const p=mkPlayer({id:'~sim',x,y}); p.bot=true; p.scripted=true; p.onGround=true; p.coyote=0.09;
+    const st={dj:false,air:false};
+    for(let f=0;f<160;f++){
+      stepPhys(p,navScriptInput(sc,f,p,st),DT,sub);
+      if(p.y>map.h-20||p.y<-900) return null;
+      if(!p.onGround) st.air=true; else if(st.air) return {j:nodeAtLanding(p),f};
+      else if(!sc.jump&&f>(sc.drop?10:90)) return null;   // never left the ground
+    }
+    return null;
+  };
+  flat.forEach(A=>{
+    const i=nodes.indexOf(A);
+    const ax1=A.x1+(A.footL?28:2), ax2=A.x2-PW-(A.footR?28:2);
+    if(ax2<ax1) return;
+    // nearby geometry only (fast)
+    const bx1=A.x1-460,bx2=A.x2+460,by1=A.y-480,by2=A.y+720;
+    const near=o=>o.x<bx2&&o.x+o.w>bx1&&o.y<by2&&o.y+o.h>by1;
+    const sub={id:map.id,w:map.w,h:map.h,theme:map.theme,spawns:[{x:-5000,y:-5000}],
+      solids:map.solids.filter(s=>s.floor||s.wall||near(s)), oneways:map.oneways.filter(near),
+      ramps:map.ramps.filter(r=>r.x2>bx1&&r.x1<bx2&&Math.max(r.y1,r.y2)>by1&&Math.min(r.y1,r.y2)<by2)};
+    // takeoff spots: ends, middle, and beside the edges of surfaces above
+    const xs=new Set([ax1,ax2,(ax1+ax2)/2]);
+    for(const B of flat){
+      if(B===A) continue; const dy=A.y-B.y;
+      if(dy<-80||dy>270||B.x2<A.x1-320||B.x1>A.x2+320) continue;
+      for(const x of [B.x1-PW-8,B.x2+8,B.x1-PW-60,B.x2+60]) if(x>=ax1&&x<=ax2) xs.add(x);
+    }
+    const spots=[...xs].map(Math.round).sort((a,b)=>a-b).filter((x,k,arr)=>k===0||x-arr[k-1]>=10);
+    const ends=[spots[0],spots[spots.length-1]];
+    const y=A.y-PHYS.PH;
+    const best=new Map();
+    const dropXs=new Set();
+    if(!solid&&A.oneway) for(let x=ax1+8;x<=ax2-8;x+=40){ const r=Math.round(x); dropXs.add(r); spots.push(r); }   // drop-through spots
+    for(const x of spots) for(const sc of (!solid&&A.oneway?NAV_SCRIPTS.concat(NAV_DROP):NAV_SCRIPTS)){
+      if(sc.drop&&!dropXs.has(x)) continue;
+      if(!sc.jump&&!sc.drop&&!((sc.d>0&&x===ends[1])||(sc.d<0&&x===ends[0]))) continue; // walk-offs only from the ends
+      const r=sim(sub,x,y,sc);
+      if(!r||r.j<0||r.j===i) continue;
+      const cost=45+r.f*1.2;
+      const prev=best.get(r.j); if(prev&&prev.cost<=cost) continue;
+      // must be robust to standing a few pixels off
+      const r1=sim(sub,Math.max(ax1,x-4),y,sc), r2=sim(sub,Math.min(ax2,x+4),y,sc);
+      if(!r1||!r2||r1.j!==r.j||r2.j!==r.j) continue;
+      best.set(r.j,{type:'move',tx:x,sc,cost});
+    }
+    for(const [j,e] of best) add(i,j,e);
+  });
+  S.solidPlats=prevSolid;
+  // all-pairs shortest paths (Floyd–Warshall) storing the first move
+  const N=nodes.length, dist=[], next=[];
+  for(let i=0;i<N;i++){ dist.push(new Float64Array(N).fill(Infinity)); next.push(new Array(N).fill(null)); dist[i][i]=0; }
+  edges.forEach((es,i)=>es.forEach(e=>{ if(e.cost<dist[i][e.to]){ dist[i][e.to]=e.cost; next[i][e.to]=e; } }));
+  for(let k=0;k<N;k++){ const dk=dist[k];
+    for(let i=0;i<N;i++){ const di=dist[i], dik=di[k]; if(dik===Infinity) continue;
+      for(let j=0;j<N;j++){ const v=dik+dk[j]; if(v<di[j]){ di[j]=v; next[i][j]=next[i][k]; } } } }
+  return NAV_CACHE[key]={nodes,edges,dist,next};
+}
+// Scripted moves bots can make (tested in simulation per map before use).
+const NAV_SCRIPTS=[];
+for(const d of [-1,1]){
+  NAV_SCRIPTS.push({d,k:0,d1:d,d2:d,dj:1,jump:1});    // jump & drift, double jump at the top
+  NAV_SCRIPTS.push({d,k:0,d1:d,d2:d,dj:0,jump:1});    // single jump & drift
+  NAV_SCRIPTS.push({d,k:10,d1:0,d2:d,dj:1,jump:1});   // straight up, then over
+  NAV_SCRIPTS.push({d,k:28,d1:0,d2:d,dj:1,jump:1});   // higher straight up, then over
+  NAV_SCRIPTS.push({d,k:12,d1:d,d2:-d,dj:1,jump:1});  // out and back (around an overhang)
+  NAV_SCRIPTS.push({d,k:22,d1:d,d2:-d,dj:1,jump:1});
+  NAV_SCRIPTS.push({d,k:0,d1:d,d2:d,dj:0,jump:0});    // walk off the edge
+  NAV_SCRIPTS.push({d,k:0,d1:d,d2:d,dj:1,jump:0});    // walk off + double jump
+  NAV_SCRIPTS.push({d,k:0,d1:d,d2:-d,dj:0,jump:0,back:1}); // walk off, tuck back under
+}
+const NAV_DROP=[{d:0,k:0,d1:0,d2:0,dj:0,jump:0,drop:1}];  // classic mode: drop through
+function navScriptInput(sc,f,p,st){
+  let dir;
+  if(sc.back){ if(st.air) st.af=(st.af||0)+1; dir=(st.af||0)>6?sc.d2:sc.d1; }
+  else dir=f<sc.k?sc.d1:sc.d2;
+  let jp=false;
+  if(sc.jump&&f===0) jp=true;
+  if(sc.dj&&!st.dj&&f>2&&!p.onGround&&(sc.jump?p.vy>-60:p.vy>120)){ jp=true; st.dj=true; }
+  return {l:dir<0,r:dir>0,down:!!sc.drop&&f<3,jumpPressed:jp,jumpHeld:true};
+}
+function navNodeUnder(nav,x,y){ // x = left of player box, y = player's bottom
+  let best=-1,by=Infinity;
+  const cx=x+PHYS.PW/2;
+  nav.nodes.forEach((n,i)=>{
+    if(cx<n.x1-2||cx>n.x2+2) return;
+    const sy=surfY(n,cx); if(sy>=y-6&&sy<by){by=sy;best=i;}
+  });
+  return best;
+}
+function navNodeOf(nav,p){
+  if(p.onGround&&p.groundPlat){
+    const cx=p.x+PHYS.PW/2;
+    let bi=-1,bd=Infinity;
+    nav.nodes.forEach((n,i)=>{
+      if(n.ref!==p.groundPlat) return;
+      const d=cx<n.x1?n.x1-cx:cx>n.x2?cx-n.x2:0;
+      if(d<bd){bd=d;bi=i;}
+    });
+    if(bi>=0&&bd<=PHYS.PW) return bi;
+  }
+  return navNodeUnder(nav,p.x,p.y+p.h);
+}
+// Follow the route to node `goal`. Returns {raw:input} / {dir,down} or null to use simple chasing.
+function navInput(b,goal,ai){
+  const nav=navFor(S.map,S.solidPlats);
+  // mid-move: keep replaying the scripted move until we land
+  if(ai.script){
+    const sc=ai.script;
+    if(b.onGround&&sc.st.air){
+      const landed=navNodeOf(nav,b);
+      if(landed!==sc.expect){ ai.missed=(ai.missed||0)+1; if(ai.missed>=3){ ai.missed=0; ai.navBan=1.2; } } else ai.missed=0;
+      ai.script=null; b.scripted=false;
+    } else if(sc.f>170){ ai.script=null; b.scripted=false; }
+    else { const inp=navScriptInput(sc.sc,sc.f++,b,sc.st); if(!b.onGround) sc.st.air=true; return {raw:inp}; }
+  }
+  if(!b.onGround) return null;
+  const cur=navNodeOf(nav,b); ai.cur=cur;
+  if(cur<0||goal<0||cur===goal){ ai.edge=null; return null; }
+  const e=nav.next[cur][goal];
+  if(!e){ ai.edge=null; return null; }
+  if(ai.edge!==e){ ai.edge=e; ai.edgeT=0; }
+  ai.edgeT=(ai.edgeT||0)+DT;
+  if(ai.edgeT>5){ ai.edge=null; ai.navBan=1.2; return null; }   // can't get it done: improvise for a bit
+  const x=b.x;
+  if(e.type==='walk') return {dir:Math.abs(e.tx-x)>4?Math.sign(e.tx-x):e.dir};
+  // go to the takeoff spot and come to a stop
+  const ice=S.map.theme.ice, dx=e.tx-x, decel=ice?1000:3600, stopD=b.vx*b.vx/(2*decel)+2;
+  // brake: on ice push the other way, on normal ground just let go (stops exactly at 0)
+  const brake=()=>ice&&Math.abs(b.vx)>40?-Math.sign(b.vx):0;
+  if(Math.abs(dx)>3||Math.abs(b.vx)>15){
+    let dir;
+    if(Math.abs(dx)<=3) dir=brake();
+    else if(Math.sign(b.vx)===Math.sign(dx)&&Math.abs(dx)<=stopD) dir=brake();
+    else dir=Math.sign(dx);
+    return {dir};
+  }
+  // start the move
+  ai.script={sc:e.sc,f:0,st:{dj:false,air:false},expect:e.to}; b.scripted=true;
+  const inp=navScriptInput(e.sc,ai.script.f++,b,ai.script.st);
+  return {raw:inp};
+}
+function pickFleeNode(nav,b,cur){
+  const taggers=[...S.players.values()].filter(p=>p.it).map(hostPos);
+  const cand=[];
+  nav.nodes.forEach((n,i)=>{
+    if(n.ramp||i===cur||(cur>=0&&nav.dist[cur][i]===Infinity)) return;
+    const cx=(n.x1+n.x2)/2;
+    let d=Infinity; for(const t of taggers) d=Math.min(d,Math.hypot(t.x-cx,(t.y-n.y)*1.3));
+    cand.push([d+Math.random()*250,i]);
+  });
+  cand.sort((a,b)=>b[0]-a[0]);
+  return cand.length?cand[(Math.random()*Math.min(4,cand.length))|0][1]:-1;
+}
+
+/* =========================================================================
    BOT AI (runs on the host only)
    ========================================================================= */
 function botInput(b,dt){
-  const ai=b.ai||(b.ai={jt:0,hold:0,wander:Math.random()<0.5?-1:1,wt:0,stuck:0,think:0,dir:0,wantJump:false,wantDown:false});
+  const ai=b.ai||(b.ai={jt:0,hold:0,wander:Math.random()<0.5?-1:1,wt:0,stuck:0,think:0,dir:0,wantJump:false,wantDown:false,goalT:0,navBan:0});
   const map=S.map;
-  ai.jt-=dt; ai.hold-=dt; ai.wt-=dt; ai.think-=dt;
+  ai.jt-=dt; ai.hold-=dt; ai.wt-=dt; ai.think-=dt; ai.goalT-=dt; ai.navBan-=dt;
   // pick nearest target (taggers chase runners, runners flee taggers)
   let target=null,best=1e9;
   for(const p of S.players.values()){
     if(p===b||(b.it?p.it:!p.it)) continue;
     const q=hostPos(p), d=Math.hypot(q.x-b.x,(q.y-b.y)*1.4);
     if(d<best){best=d;target=q;}
+  }
+  // ---- route-following (falls through to simple chasing when on the same surface)
+  if(ai.script&&(ai.navBan>0||!target)){ ai.script=null; b.scripted=false; }
+  if(ai.navBan<=0&&target){
+    const nav=navFor(map,S.solidPlats);
+    let goal=-1;
+    if(b.it){
+      goal=navNodeUnder(nav,target.x,target.y+PHYS.PH);
+      // no known route there? head for the reachable surface closest to them instead
+      const cur=b.onGround?navNodeOf(nav,b):ai.cur;
+      if(goal>=0&&cur!=null&&cur>=0&&cur!==goal&&nav.dist[cur][goal]===Infinity){
+        let bj=-1,bd=Infinity;
+        nav.nodes.forEach((n,j)=>{
+          if(nav.dist[cur][j]===Infinity) return;
+          const nx=clamp(target.x+15,n.x1,n.x2), d=Math.hypot(nx-target.x-15,(surfY(n,nx)-target.y-PHYS.PH)*1.2);
+          if(d<bd){bd=d;bj=j;}
+        });
+        goal=bj;
+      }
+    }
+    else if(best>190){
+      if(ai.goalT<=0||ai.goal==null||ai.goal<0||ai.cur===ai.goal){ ai.goal=pickFleeNode(nav,b,ai.cur==null?navNodeOf(nav,b):ai.cur); ai.goalT=2.5+Math.random()*2; }
+      goal=ai.goal;
+    }
+    const nv=goal>=0||ai.script?navInput(b,goal,ai):null;
+    if(nv&&nv.raw){ ai.stuck=0; return nv.raw; }
+    if(nv){
+      let jumpPressed=false;
+      if(nv.jump&&ai.jt<=0&&(b.onGround||b.airJumps>0)){ jumpPressed=true; ai.jt=0.18; }
+      if(nv.hold) ai.hold=0.12;
+      ai.stuck=0;
+      return {l:nv.dir<0,r:nv.dir>0,down:!!nv.down,jumpPressed,jumpHeld:ai.hold>0};
+    }
   }
   if(ai.think<=0){        // small reaction delay so bots feel human
     ai.think=0.08+Math.random()*0.12;
@@ -1310,8 +1562,16 @@ function showLobby(){
   $('lobbyMsg').textContent=''; menuMsg('');
   broadcastLobby(); renderLobby();
 }
+// Bots need a route map of the level; build it in the background while the host is in the lobby.
+let warmT=0;
+function warmNav(){
+  if(!S.isHost||!(S.settings.bots>0)) return;
+  clearTimeout(warmT);
+  warmT=setTimeout(()=>{ try{ navFor(getMap(S.settings.map),S.settings.solid!==false); }catch(e){} },120);
+}
 function renderLobby(){
   if(S.mode!=='lobby') return;
+  warmNav();
   const host=S.isHost;
   $('codeShow').textContent=S.offline?'PRACTICE':S.code;
   $('codeLabel').textContent=S.offline?'Offline practice — just you and the bots':'Game code — share it with friends';
