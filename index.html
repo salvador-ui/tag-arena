@@ -113,7 +113,7 @@ kbd{background:#fff;border:2px solid var(--line);border-bottom-width:4px;border-
     <div class="keys">
       <span><kbd>A</kbd><kbd>D</kbd> / <kbd>←</kbd><kbd>→</kbd></span><span>Run</span>
       <span><kbd>W</kbd> / <kbd>↑</kbd> / <kbd>Space</kbd></span><span>Jump (press again in air to double jump)</span>
-      <span><kbd>S</kbd> / <kbd>↓</kbd></span><span>Drop through platforms</span>
+      <span><kbd>S</kbd> / <kbd>↓</kbd></span><span>Drop through platforms (when solid platforms are off)</span>
       <span><kbd>M</kbd></span><span>Mute</span>
     </div>
     <div id="verTag" class="hint"></div>
@@ -141,6 +141,8 @@ kbd{background:#fff;border:2px solid var(--line);border-bottom-width:4px;border-
             <option value="30">30 seconds</option><option value="60">1 minute</option><option value="90">1:30</option>
             <option value="120">2 minutes</option><option value="180">3 minutes</option><option value="300">5 minutes</option>
           </select></div>
+        <div class="setting"><span>Solid platforms<small style="display:block;font-weight:400;opacity:.6;font-size:12px">Off = jump up through platforms, ↓ to drop</small></span>
+          <button id="sSolid" class="small green">ON</button></div>
         <div class="setting"><span>Bots</span>
           <div class="stepper"><button class="ghost" data-step="bots:-1">−</button><b id="sBots">0</b><button class="ghost" data-step="bots:1">+</button></div></div>
         <div class="lbl">Map</div>
@@ -308,7 +310,7 @@ function getMap(id){ if(!MAP_DEFS[id]) id='meadow'; return MAP_CACHE[id]||(MAP_C
 const DT=1/60;
 const PHYS={GRAV:2300,SPEED:330,JUMP:790,JUMP2:700,BOUNCE:1350,PW:30,PH:30};
 const TAG_COOLDOWN=1.5;          // new tagger can't tag for this long (no instant tag-backs)
-const VERSION='1.0.0';
+const VERSION='1.1.0';
 const MAX_PLAYERS=12;
 const PEER_PREFIX='tagarena-v1-';
 const COLORS=['#ff4d4d','#ff9f1c','#ffd23f','#7bd389','#2ec4b6','#3a86ff','#8338ec','#ff5fa2','#f5f5f5','#3b3b4f','#a0522d','#00e5ff'];
@@ -324,7 +326,8 @@ const S={
   mode:'menu',            // menu | lobby | game | results
   isHost:false, offline:false, myId:null, code:'',
   profile:loadProfile(),
-  settings:{taggers:1,duration:90,map:'meadow',bots:0},
+  settings:{taggers:1,duration:90,map:'meadow',bots:0,solid:true},
+  solidPlats:true,
   roster:new Map(),       // id -> {id,n,name,color,bot}
   nextN:1,
   players:new Map(),      // in-match player objects
@@ -433,9 +436,11 @@ function stepPhys(p,inp,dt,map){
   let g=PHYS.GRAV; if(p.vy<0&&!inp.jumpHeld) g*=2.3;   // short hop when jump released
   const prevVy=p.vy;
   p.vy=Math.min(p.vy+g*dt,1400);
-  if(inp.down&&p.onGround) p.dropT=0.22; else p.dropT-=dt;
+  const solidP=S.solidPlats;   // match setting: platforms block from below/sides too
+  if(solidP) p.dropT=0;
+  else if(inp.down&&p.onGround) p.dropT=0.22; else p.dropT-=dt;
 
-  const prevBottom=p.y+p.h, wasGround=p.onGround;
+  let prevBottom=p.y+p.h; const wasGround=p.onGround;
   // --- X against solids
   p.x+=p.vx*dt;
   for(const s of map.solids) if(overlap(p,s)){
@@ -443,31 +448,55 @@ function stepPhys(p,inp,dt,map){
     else { const l=p.x+p.w-s.x, r=s.x+s.w-p.x; p.x+=l<r?-l:r; }
     p.vx=0;
   }
+  if(solidP) for(const o of map.oneways){
+    if(o.bounce||!overlap(p,o)) continue;
+    if(p.y+p.h-o.y<=18&&p.vy>=0){ p.y=o.y-p.h; prevBottom=o.y; continue; } // step up (e.g. top of a ramp)
+    if(p.vx>0) p.x=o.x-p.w; else if(p.vx<0) p.x=o.x+o.w;
+    else { const l=p.x+p.w-o.x, r=o.x+o.w-p.x; p.x+=l<r?-l:r; }
+    p.vx=0;
+  }
   // --- Y against solids
+  const prevY=p.y;
   p.y+=p.vy*dt; p.onGround=false;
   let landed=false;
   for(const s of map.solids) if(overlap(p,s)){
-    if(p.vy>0){p.y=s.y-p.h;landed=true;} else p.y=s.y+s.h;
+    if(p.vy>0){p.y=s.y-p.h;landed=true;p.groundPlat=s;} else p.y=s.y+s.h;
     p.vy=0;
   }
-  // --- one-way platforms, pads and ramps (only when falling / standing)
-  if(p.dropT<=0&&p.vy>=0&&!landed){
+  // --- solid platforms & ramps block you from below (bonk your head)
+  if(solidP&&p.vy<0){
     for(const o of map.oneways){
-      if(p.x+p.w>o.x&&p.x<o.x+o.w&&prevBottom<=o.y+0.5&&p.y+p.h>=o.y){
+      if(o.bounce) continue;
+      if(p.x+p.w>o.x&&p.x<o.x+o.w&&prevY>=o.y+o.h-0.5&&p.y<o.y+o.h){ p.y=o.y+o.h; p.vy=0; p.bonk=o; ev=5; break; }
+    }
+    if(p.vy<0){
+      const cx=p.x+p.w/2;
+      for(const r of map.ramps){
+        if(cx<r.x1||cx>r.x2) continue;
+        const ryb=r.y1+(cx-r.x1)*(r.y2-r.y1)/(r.x2-r.x1)+14;
+        if(prevY>=ryb-3&&p.y<ryb){ p.y=ryb; p.vy=0; ev=5; p.bonk={x:r.x1,w:r.x2-r.x1}; break; }
+      }
+    }
+  }
+  // --- one-way platforms, pads and ramps (only when falling / standing)
+  if(p.dropT<=0&&p.vy>=0){
+    if(!landed) for(const o of map.oneways){
+      if(p.x+p.w>o.x&&p.x<o.x+o.w&&prevBottom<=o.y+(wasGround?6:0.5)&&p.y+p.h>=o.y){
         p.y=o.y-p.h;
         if(o.bounce){p.vy=-PHYS.BOUNCE;p.airJumps=1;ev=3;}
-        else{p.vy=0;landed=true;}
+        else{p.vy=0;landed=true;p.groundPlat=o;}
         break;
       }
     }
-    if(!landed&&ev!==3){
+    if(ev!==3){
       const cx=p.x+p.w/2, b=p.y+p.h;
       for(const r of map.ramps){
         if(cx<r.x1||cx>r.x2) continue;
         const sl=(r.y2-r.y1)/(r.x2-r.x1), ry=r.y1+(cx-r.x1)*sl;
+        if(landed&&ry>=b) continue;   // already standing on something higher (e.g. floor at ramp foot)
         const step=Math.abs(sl)*Math.abs(p.vx)*dt+4;
         if(b>=ry-(wasGround?step:0)&&prevBottom<=ry+step+(wasGround?10:0)){
-          p.y=ry-p.h;p.vy=0;landed=true;break;
+          p.y=ry-p.h;p.vy=0;landed=true;p.groundPlat=null;break;
         }
       }
     }
@@ -518,6 +547,19 @@ function botInput(b,dt){
           if(Math.random()<0.15) ai.wantJump=true;
         }
       }
+    }
+  }
+  if(S.solidPlats){
+    // bumped a platform from below: run to its nearest edge, then jump again
+    ai.gapT=(ai.gapT||0)-dt;
+    if(ai.gapT>0&&ai.gapPlat){
+      const cx=b.x+15, gp=ai.gapPlat;
+      if(cx<gp.x-12||cx>gp.x+gp.w+12) ai.gapT=0; else { ai.dir=ai.gapDir; ai.wantJump=false; }
+    }
+    // chasing someone below while standing on a platform: walk off the nearest edge
+    const gp=b.groundPlat;
+    if(target&&b.it&&b.onGround&&gp&&!gp.floor&&target.y-b.y>70&&Math.abs(target.x-b.x)<220){
+      const cx=b.x+15; ai.dir=(cx-gp.x)<(gp.x+gp.w-cx)?-1:1;
     }
   }
   // stuck against a wall -> jump
@@ -670,13 +712,13 @@ function hostStartMatch(){
   const ids=list.map(r=>r.id).sort(()=>Math.random()-0.5);
   const taggers=new Set(ids.slice(0,nT));
   const spawns=map.spawns.slice().sort(()=>Math.random()-0.5);
-  const msg={t:'go',map:map.id,dur:S.settings.duration,cd:3,
+  const msg={t:'go',map:map.id,dur:S.settings.duration,cd:3,solid:S.settings.solid!==false,
     players:list.map((r,i)=>({...r,x:spawns[i%spawns.length].x,y:spawns[i%spawns.length].y,it:taggers.has(r.id)}))};
   bcastR(msg);
   beginMatch(msg);
 }
 function startMsgFor(){
-  return {t:'go',map:S.map.id,dur:S.timeLeft,cd:Math.max(0,S.countdown),
+  return {t:'go',map:S.map.id,dur:S.timeLeft,cd:Math.max(0,S.countdown),solid:S.solidPlats,
     players:[...S.players.values()].map(p=>({id:p.id,n:p.n,name:p.name,color:p.color,bot:p.bot,
       x:p.remote?p.tx:p.x,y:p.remote?p.ty:p.y,it:p.it}))};
 }
@@ -827,6 +869,7 @@ function leaveSession(silent){
    ========================================================================= */
 function beginMatch(msg){
   S.map=getMap(msg.map);
+  S.solidPlats=msg.solid!==false;
   S.players=new Map(); S.numToId={};
   for(const o of msg.players){
     const p=mkPlayer(o);
@@ -857,6 +900,10 @@ function tick(dt){
   if(S.me){ const ev=stepPhys(S.me,inp,dt,S.map); localFx(S.me,ev,true); }
   if(S.isHost) for(const p of S.players.values()) if(p.bot){
     const ev=stepPhys(p,frozen?NOINPUT:botInput(p,dt),dt,S.map); localFx(p,ev,false);
+    if(ev===5&&p.ai&&p.bonk){ // hit a ceiling: go around it to the nearest edge
+      const cx=p.x+15; p.ai.gapT=0.9; p.ai.gapPlat=p.bonk;
+      p.ai.gapDir=(cx-p.bonk.x)<(p.bonk.x+p.bonk.w-cx)?-1:1;
+    }
   }
   // smooth + dead-reckon remote players
   const t=now(), k=1-Math.exp(-dt*22);
@@ -1284,6 +1331,7 @@ function renderLobby(){
   const st=S.settings;
   $('sTaggers').textContent=st.taggers; $('sBots').textContent=st.bots;
   $('sDuration').value=String(st.duration);
+  const solid=st.solid!==false; $('sSolid').textContent=solid?'ON':'OFF'; $('sSolid').className='small '+(solid?'green':'ghost'); $('sSolid').disabled=!host;
   document.querySelectorAll('[data-step]').forEach(b=>b.disabled=!host);
   $('sDuration').disabled=!host;
   $('hostOnly').classList.toggle('hidden',host);
@@ -1355,6 +1403,7 @@ document.querySelectorAll('[data-step]').forEach(b=>b.onclick=()=>{
   S.settings.taggers=clamp(S.settings.taggers,1,Math.max(1,S.roster.size-1));
   broadcastLobby(); renderLobby();
 });
+$('sSolid').onclick=()=>{ if(!S.isHost) return; S.settings.solid=S.settings.solid===false; broadcastLobby(); renderLobby(); };
 $('sDuration').onchange=()=>{ if(!S.isHost) return; S.settings.duration=+$('sDuration').value; broadcastLobby(); renderLobby(); };
 $('copyBtn').onclick=()=>{ navigator.clipboard&&navigator.clipboard.writeText(S.code); $('copyBtn').textContent='Copied!'; setTimeout(()=>$('copyBtn').textContent='Copy code',1200); };
 $('startBtn').onclick=()=>hostStartMatch();

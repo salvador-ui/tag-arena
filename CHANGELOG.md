@@ -3,6 +3,18 @@
 All notable changes to Tag Arena. Each version's single HTML file is attached to its
 [GitHub release](https://github.com/salvador-ui/tag-arena/releases).
 
+## [1.1.0] - 2026-12-04
+
+### Added
+- **Solid platforms** match setting (on by default): platforms and ramps are solid from every side,
+  so you bump your head instead of jumping up through them. Turn it off in the lobby for the classic
+  jump-through platforms with ↓ to drop down.
+- Bots find their way around solid platforms (head for the nearest edge, walk off ledges to chase).
+
+### Fixed
+- Walking along the floor into the bottom of a ramp now walks you up the ramp instead of passing under it.
+- Walking off the top of a ramp onto a platform no longer occasionally drops you through it.
+
 ## [1.0.0] - 2026-12-04
 
 First release.
